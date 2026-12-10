@@ -451,6 +451,7 @@ struct CollectiveMainloopFwdSm80 {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>> smem_q;
     };
     using TensorStorageDefault = std::conditional_t<Share_QV_Smem, TensorStorageSharedQV, TensorStorageSeparateQV>;
+    static constexpr bool TrimHighRows = Is_QSA_FP8 && QsaConfig::TrimHighRows;
     static constexpr bool Share_KV_Smem = Is_QSA_FP8 && QsaConfig::ShareKV;
     static_assert(!Share_KV_Smem || (kStages == 1 && !Q_in_regs), "Shared KV requires serialized single-stage loads");
 #ifdef FLASHATTENTION_QSA_FP8
@@ -1132,7 +1133,7 @@ struct CollectiveMainloopFwdSm80 {
         };
 
         auto sync_threads = [] {
-            if constexpr (Is_QSA_FP8 && QsaConfig::FixedGroup && QsaConfig::Group == 6) {
+            if constexpr (TrimHighRows) {
                 static_assert(NumMmaThreads == 32);
                 __syncwarp();
             } else {
@@ -1156,7 +1157,6 @@ struct CollectiveMainloopFwdSm80 {
 
         auto fwd_step = [&](int const n_block, auto mask_fn, auto is_first_iter_type, auto check_inf_type) {
             static constexpr bool Is_first_iter = decltype(is_first_iter_type)::value;
-            static constexpr bool TrimHighRows = Is_QSA_FP8 && QsaConfig::FixedGroup && QsaConfig::Group == 6;
             static constexpr bool Check_inf = decltype(check_inf_type)::value || TrimHighRows;
 #if defined(USE_PPU) && defined(FLASHATTENTION_ENABLE_QSA)
             static constexpr bool QsaTileIndexPipeline = Is_QSA && PagedKV
@@ -1238,7 +1238,7 @@ struct CollectiveMainloopFwdSm80 {
                 mask_fn(tSrS, n_block);
                 if constexpr (TrimHighRows) {
                     // Padded high rows have no observable output. Make their
-                    // probability mass identically zero, keeping the six live rows unchanged.
+                    // probability mass identically zero, keeping the live rows unchanged.
                 #pragma unroll
                     for (int i = 0; i < size(tSrS); ++i) {
                         if ((i % 8) & 2) tSrS(i) = -INFINITY;
@@ -1423,7 +1423,7 @@ struct CollectiveMainloopFwdSm80 {
                         for (int mm = 0; mm < size<1>(tOrO); ++mm) {
                             auto ap = tOrP(_, mm, 0);
                             auto cp = tOrO(_, mm, nn);
-                            qsa_fp8_mma_fp32_add_sixhead(ap, rb, cp, 0U);
+                            qsa_fp8_mma_fp32_add_low_rows(ap, rb, cp, 0U);
                         }
                     };
                     decltype(load_v_fragment(0)) v_fragments[16];
@@ -1455,8 +1455,8 @@ struct CollectiveMainloopFwdSm80 {
                             for (int mm = 0; mm < size<1>(tOrO); ++mm) {
                                 auto ap = tOrP(_,mm,kk);
                                 auto cp = tOrO(_,mm,nn);
-                                if constexpr (Is_QSA && QsaConfig::FixedGroup && QsaConfig::Group == 6) {
-                                    qsa_fp8_mma_fp32_add_sixhead(ap, rb, cp, 0U);
+                                if constexpr (TrimHighRows) {
+                                    qsa_fp8_mma_fp32_add_low_rows(ap, rb, cp, 0U);
                                 } else {
                                     qsa_fp8_mma_fp32_add(ap, rb, cp,
                                         (pv_dependencies[nn % 6] & unsigned(params.window_size_right)));
@@ -1521,7 +1521,7 @@ struct CollectiveMainloopFwdSm80 {
 #endif
             if constexpr (Is_QSA_FP8) {
                 sync_threads();
-                if constexpr (Share_KV_Smem && !TrimHighRows) { load_K_next(); } // The six-head path prefetched K after its final V read.
+                if constexpr (Share_KV_Smem && !TrimHighRows) { load_K_next(); } // The low-row path prefetched K after its final V read.
             } else {
                 if constexpr (kStages > 1) { load_K_next(); }
             }
